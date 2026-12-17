@@ -19,7 +19,7 @@ STALE_TICK_LIMIT_SEC = 90
 MIN_PAYOUT_THRESHOLD = 85
 BATCH_SIZE = 5
 ROTATION_INTERVAL_SEC = 1800   # 30-minute round-robin rotation
-PAYOUT_POLL_INTERVAL_SEC = 60  # Tightened from 180s to 60s (~1,440 req/day)
+PAYOUT_POLL_INTERVAL_SEC = 60  # Polls /v1/symbols every 60s (~1,440 req/day)
 
 # Mirror of SQL-verified toxic trap pairs from index.ts so zero stream slots are wasted
 BLOCKED_PAIRS = {
@@ -39,6 +39,16 @@ BLOCKED_PAIRS = {
 ROTATION_INDEX = 0
 CLEAN_POOL_SIZE = 0
 STREAM_START_TS = 0.0
+
+
+def safe_int_payout(raw_val, default: int = 0) -> int:
+    """Safely converts OTCharts payout values to int, handling None/null."""
+    if raw_val is None:
+        return default
+    try:
+        return int(raw_val)
+    except (TypeError, ValueError):
+        return default
 
 
 def update_candle(symbol: str, price: float, ts: float, tf: int = 60):
@@ -85,9 +95,9 @@ async def fetch_next_clean_batch(client: httpx.AsyncClient, headers: dict) -> li
         if s.get("symbol", "").endswith("_otc")
         and s.get("symbol", "") not in BLOCKED_PAIRS
         and s.get("open", True)
-        and int(s.get("payout", 0)) >= MIN_PAYOUT_THRESHOLD
+        and safe_int_payout(s.get("payout"), 0) >= MIN_PAYOUT_THRESHOLD
     ]
-    otc_pairs.sort(key=lambda x: (-int(x.get("payout", 0)), x.get("symbol", "")))
+    otc_pairs.sort(key=lambda x: (-safe_int_payout(x.get("payout"), 0), x.get("symbol", "")))
 
     CLEAN_POOL_SIZE = len(otc_pairs)
     if CLEAN_POOL_SIZE == 0:
@@ -104,7 +114,7 @@ async def fetch_next_clean_batch(client: httpx.AsyncClient, headers: dict) -> li
 
 
 async def refresh_payouts_and_watchdog_loop():
-    """Refreshes payouts every 60s."""
+    """Refreshes payouts every 60s, safely ignoring null payout entries."""
     headers = {"Authorization": f"Bearer {API_KEY}"}
     while True:
         await asyncio.sleep(PAYOUT_POLL_INTERVAL_SEC)
@@ -118,8 +128,9 @@ async def refresh_payouts_and_watchdog_loop():
                     symbols = data.get("symbols", data) if isinstance(data, dict) else data
                     for s in symbols:
                         sym_id = s.get("symbol")
-                        if sym_id:
-                            PAIR_PAYOUTS[sym_id] = int(s.get("payout", 85))
+                        raw_payout = s.get("payout")
+                        if sym_id and raw_payout is not None:
+                            PAIR_PAYOUTS[sym_id] = safe_int_payout(raw_payout, PAIR_PAYOUTS.get(sym_id, 85))
         except Exception as e:
             print(f"Payout refresh warning: {e}")
 
@@ -150,17 +161,17 @@ async def stream_engine():
                 now_ts = time.time()
                 STREAM_START_TS = now_ts
                 for p in batch:
-                    PAIR_PAYOUTS[p["symbol"]] = int(p.get("payout", 88))
+                    PAIR_PAYOUTS[p["symbol"]] = safe_int_payout(p.get("payout"), 88)
                     LAST_TICK_TS[p["symbol"]] = now_ts
 
                 print(
                     f"Clean Round-Robin Batch ({len(ACTIVE_PAIRS)}/{CLEAN_POOL_SIZE} eligible): "
-                    f"{[(p['symbol'], p.get('payout')) for p in batch]}"
+                    f"{[(p['symbol'], safe_int_payout(p.get('payout'), 0)) for p in batch]}"
                 )
 
                 for p in batch:
                     s_id = p["symbol"]
-                    payout_val = int(p.get("payout", 88))
+                    payout_val = safe_int_payout(p.get("payout"), 88)
                     c_res = await client.get(
                         f"https://otcharts.com/v1/candles?venue=quotex&symbol={s_id}&tf=60&limit=50",
                         headers=headers,
