@@ -18,6 +18,22 @@ API_KEY = os.getenv("OTCHARTS_API_KEY", "").strip()
 STALE_TICK_LIMIT_SEC = 90
 MIN_PAYOUT_THRESHOLD = 85
 
+# Mirror of SQL-verified toxic trap pairs from index.ts so zero stream slots are wasted
+BLOCKED_PAIRS = {
+    "BCHUSD_otc",
+    "ETCUSD_otc",
+    "EURNZD_otc",
+    "EURUSD_otc",
+    "USDMXN_otc",
+    "CADCHF_otc",
+    "USDEGP_otc",
+    "NZDCAD_otc",
+    "USDPKR_otc",
+    "AUDJPY_otc",
+    "GBPAUD_otc",
+}
+
+
 def update_candle(symbol: str, price: float, ts: float, tf: int = 60):
     """Aggregates live tick stream into clean closed OHLC candles (tf=60 for 1m)."""
     candle_time = (int(ts) // tf) * tf
@@ -45,8 +61,9 @@ def update_candle(symbol: str, price: float, ts: float, tf: int = 60):
         c["close"] = price
         c["payout"] = payout
 
+
 async def fetch_top_otc_pairs(client: httpx.AsyncClient, headers: dict) -> list[dict]:
-    """Fetches open Quotex OTC pairs paying >= 85%, sorted by highest payout."""
+    """Fetches open Quotex OTC pairs paying >= 85%, excluding BLOCKED_PAIRS, sorted by payout."""
     sym_res = await client.get("https://otcharts.com/v1/symbols?venue=quotex", headers=headers)
     if sym_res.status_code != 200:
         print(f"Symbols fetch failed: HTTP {sym_res.status_code} - {sym_res.text}")
@@ -57,14 +74,16 @@ async def fetch_top_otc_pairs(client: httpx.AsyncClient, headers: dict) -> list[
     otc_pairs = [
         s for s in symbols
         if s.get("symbol", "").endswith("_otc")
+        and s.get("symbol", "") not in BLOCKED_PAIRS
         and s.get("open", True)
         and int(s.get("payout", 0)) >= MIN_PAYOUT_THRESHOLD
     ]
     otc_pairs.sort(key=lambda x: int(x.get("payout", 0)), reverse=True)
     return otc_pairs[:5]
 
+
 async def refresh_payouts_and_watchdog_loop():
-    """Single background loop: refreshes payouts every 3m and triggers reconnect if pairs go stale or drop <85%."""
+    """Refreshes payouts every 3m."""
     headers = {"Authorization": f"Bearer {API_KEY}"}
     while True:
         await asyncio.sleep(180)
@@ -83,6 +102,7 @@ async def refresh_payouts_and_watchdog_loop():
         except Exception as e:
             print(f"Payout refresh warning: {e}")
 
+
 async def stream_engine():
     global ACTIVE_PAIRS
     headers = {"Authorization": f"Bearer {API_KEY}"}
@@ -97,11 +117,10 @@ async def stream_engine():
             async with httpx.AsyncClient(timeout=15.0) as client:
                 top_5 = await fetch_top_otc_pairs(client, headers)
                 if not top_5:
-                    print("No >=85% OTC pairs available. Retrying in 15s...")
+                    print("No clean >=85% OTC pairs available. Retrying in 15s...")
                     await asyncio.sleep(15)
                     continue
 
-                # Reset stale buffers on fresh stream start
                 CANDLE_STORE.clear()
                 CURRENT_CANDLES.clear()
                 LAST_TICK_TS.clear()
@@ -112,7 +131,7 @@ async def stream_engine():
                     PAIR_PAYOUTS[p["symbol"]] = int(p.get("payout", 88))
                     LAST_TICK_TS[p["symbol"]] = now_ts
 
-                print(f"Top 5 High-Payout OTC Pairs (>=85%): {[(p['symbol'], p.get('payout')) for p in top_5]}")
+                print(f"Top 5 Clean OTC Pairs (>=85%): {[(p['symbol'], p.get('payout')) for p in top_5]}")
 
                 for p in top_5:
                     s_id = p["symbol"]
@@ -146,7 +165,6 @@ async def stream_engine():
                     async for sse in event_source.aiter_sse():
                         now_ts = time.time()
 
-                        # Self-healing watchdog: if ANY active pair stalls > 90s or drops < 85%, reconnect & rotate
                         stale_pairs = [
                             s for s in ACTIVE_PAIRS
                             if (now_ts - LAST_TICK_TS.get(s, 0)) > STALE_TICK_LIMIT_SEC
@@ -172,10 +190,12 @@ async def stream_engine():
             print(f"Stream interrupted: {e}. Reconnecting in 5s...")
             await asyncio.sleep(5)
 
+
 @app.on_event("startup")
 async def startup():
     asyncio.create_task(stream_engine())
     asyncio.create_task(refresh_payouts_and_watchdog_loop())
+
 
 @app.get("/candles")
 def get_candles():
@@ -190,13 +210,14 @@ def get_candles():
             fresh_store[sym] = combined
     return fresh_store
 
+
 @app.get("/")
 def health():
     now_ts = time.time()
     tick_ages = {s: round(now_ts - LAST_TICK_TS.get(s, 0), 1) for s in ACTIVE_PAIRS}
     return {
         "status": "ok",
-        "provider": "OTCharts Live Stream (Anti-Freeze Watchdog v2)",
+        "provider": "OTCharts Live Stream (Clean Top 5 v3)",
         "active_pairs": ACTIVE_PAIRS,
         "payouts": {s: PAIR_PAYOUTS.get(s) for s in ACTIVE_PAIRS},
         "tick_age_sec": tick_ages,
