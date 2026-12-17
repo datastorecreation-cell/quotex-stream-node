@@ -17,6 +17,9 @@ PAIR_PAYOUTS: dict[str, int] = {}
 API_KEY = os.getenv("OTCHARTS_API_KEY", "").strip()
 STALE_TICK_LIMIT_SEC = 90
 MIN_PAYOUT_THRESHOLD = 85
+BATCH_SIZE = 5
+ROTATION_INTERVAL_SEC = 1800   # 30-minute round-robin rotation
+PAYOUT_POLL_INTERVAL_SEC = 60  # Tightened from 180s to 60s (~1,440 req/day)
 
 # Mirror of SQL-verified toxic trap pairs from index.ts so zero stream slots are wasted
 BLOCKED_PAIRS = {
@@ -32,6 +35,10 @@ BLOCKED_PAIRS = {
     "AUDJPY_otc",
     "GBPAUD_otc",
 }
+
+ROTATION_INDEX = 0
+CLEAN_POOL_SIZE = 0
+STREAM_START_TS = 0.0
 
 
 def update_candle(symbol: str, price: float, ts: float, tf: int = 60):
@@ -62,8 +69,10 @@ def update_candle(symbol: str, price: float, ts: float, tf: int = 60):
         c["payout"] = payout
 
 
-async def fetch_top_otc_pairs(client: httpx.AsyncClient, headers: dict) -> list[dict]:
-    """Fetches open Quotex OTC pairs paying >= 85%, excluding BLOCKED_PAIRS, sorted by payout."""
+async def fetch_next_clean_batch(client: httpx.AsyncClient, headers: dict) -> list[dict]:
+    """Fetches open Quotex OTC pairs >=85%, excludes BLOCKED_PAIRS, and returns the next 5-pair round-robin batch."""
+    global ROTATION_INDEX, CLEAN_POOL_SIZE
+
     sym_res = await client.get("https://otcharts.com/v1/symbols?venue=quotex", headers=headers)
     if sym_res.status_code != 200:
         print(f"Symbols fetch failed: HTTP {sym_res.status_code} - {sym_res.text}")
@@ -78,15 +87,27 @@ async def fetch_top_otc_pairs(client: httpx.AsyncClient, headers: dict) -> list[
         and s.get("open", True)
         and int(s.get("payout", 0)) >= MIN_PAYOUT_THRESHOLD
     ]
-    otc_pairs.sort(key=lambda x: int(x.get("payout", 0)), reverse=True)
-    return otc_pairs[:5]
+    otc_pairs.sort(key=lambda x: (-int(x.get("payout", 0)), x.get("symbol", "")))
+
+    CLEAN_POOL_SIZE = len(otc_pairs)
+    if CLEAN_POOL_SIZE == 0:
+        return []
+
+    if CLEAN_POOL_SIZE <= BATCH_SIZE:
+        ROTATION_INDEX = 0
+        return otc_pairs
+
+    start = ROTATION_INDEX % CLEAN_POOL_SIZE
+    batch = [otc_pairs[(start + offset) % CLEAN_POOL_SIZE] for offset in range(BATCH_SIZE)]
+    ROTATION_INDEX = (start + BATCH_SIZE) % CLEAN_POOL_SIZE
+    return batch
 
 
 async def refresh_payouts_and_watchdog_loop():
-    """Refreshes payouts every 3m."""
+    """Refreshes payouts every 60s."""
     headers = {"Authorization": f"Bearer {API_KEY}"}
     while True:
-        await asyncio.sleep(180)
+        await asyncio.sleep(PAYOUT_POLL_INTERVAL_SEC)
         if not API_KEY or not ACTIVE_PAIRS:
             continue
         try:
@@ -104,7 +125,7 @@ async def refresh_payouts_and_watchdog_loop():
 
 
 async def stream_engine():
-    global ACTIVE_PAIRS
+    global ACTIVE_PAIRS, STREAM_START_TS
     headers = {"Authorization": f"Bearer {API_KEY}"}
 
     while True:
@@ -115,8 +136,8 @@ async def stream_engine():
                 continue
 
             async with httpx.AsyncClient(timeout=15.0) as client:
-                top_5 = await fetch_top_otc_pairs(client, headers)
-                if not top_5:
+                batch = await fetch_next_clean_batch(client, headers)
+                if not batch:
                     print("No clean >=85% OTC pairs available. Retrying in 15s...")
                     await asyncio.sleep(15)
                     continue
@@ -125,15 +146,19 @@ async def stream_engine():
                 CURRENT_CANDLES.clear()
                 LAST_TICK_TS.clear()
 
-                ACTIVE_PAIRS = [p["symbol"] for p in top_5]
+                ACTIVE_PAIRS = [p["symbol"] for p in batch]
                 now_ts = time.time()
-                for p in top_5:
+                STREAM_START_TS = now_ts
+                for p in batch:
                     PAIR_PAYOUTS[p["symbol"]] = int(p.get("payout", 88))
                     LAST_TICK_TS[p["symbol"]] = now_ts
 
-                print(f"Top 5 Clean OTC Pairs (>=85%): {[(p['symbol'], p.get('payout')) for p in top_5]}")
+                print(
+                    f"Clean Round-Robin Batch ({len(ACTIVE_PAIRS)}/{CLEAN_POOL_SIZE} eligible): "
+                    f"{[(p['symbol'], p.get('payout')) for p in batch]}"
+                )
 
-                for p in top_5:
+                for p in batch:
                     s_id = p["symbol"]
                     payout_val = int(p.get("payout", 88))
                     c_res = await client.get(
@@ -164,6 +189,10 @@ async def stream_engine():
                     print("Live Quotex OTC multi-pair stream connected!")
                     async for sse in event_source.aiter_sse():
                         now_ts = time.time()
+
+                        if (now_ts - STREAM_START_TS) >= ROTATION_INTERVAL_SEC:
+                            print("30-minute rotation reached — rotating to next clean 5-pair batch...")
+                            break
 
                         stale_pairs = [
                             s for s in ACTIVE_PAIRS
@@ -215,10 +244,14 @@ def get_candles():
 def health():
     now_ts = time.time()
     tick_ages = {s: round(now_ts - LAST_TICK_TS.get(s, 0), 1) for s in ACTIVE_PAIRS}
+    remaining_sec = max(0, round(ROTATION_INTERVAL_SEC - (now_ts - STREAM_START_TS))) if STREAM_START_TS else ROTATION_INTERVAL_SEC
     return {
         "status": "ok",
-        "provider": "OTCharts Live Stream (Clean Top 5 v3)",
+        "provider": "OTCharts Live Stream (Clean Round-Robin v4 + 60s Poll)",
+        "clean_pool_size": CLEAN_POOL_SIZE,
+        "payout_poll_sec": PAYOUT_POLL_INTERVAL_SEC,
         "active_pairs": ACTIVE_PAIRS,
+        "next_rotation_in_sec": remaining_sec,
         "payouts": {s: PAIR_PAYOUTS.get(s) for s in ACTIVE_PAIRS},
         "tick_age_sec": tick_ages,
     }
