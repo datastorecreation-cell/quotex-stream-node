@@ -34,6 +34,13 @@ BLOCKED_PAIRS = {
     "USDPKR_otc",
     "AUDJPY_otc",
     "GBPAUD_otc",
+    # Added 21 Dec 4-Day SQL Audit (synced with index.ts):
+    "NZDCHF_otc",  # 16.7% (2W/10L)
+    "BNBUSD_otc",  # 30.0% (6W/14L)
+    "ATOUSD_otc",  # 30.0% (3W/7L)
+    "USDBDT_otc",  # 33.3% (5W/10L)
+    "SOLUSD_otc",  # 34.8% (8W/15L)
+    "USDARS_otc",  # 38.1% (8W/13L)
 }
 
 ROTATION_INDEX = 0
